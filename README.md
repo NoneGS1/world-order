@@ -35,7 +35,7 @@ No AI key is needed for this.
 | `world-order-site/firestore.rules` | Database security rules |
 | `world-order-site/SETUP.md` | Setup guide |
 | `ai-diplomat/` | Optional Cloudflare Worker that answers messages sent to AI-run nations |
-| `tools/test/` | Headless Chrome tests (macOS): `tools/test/run.sh test14.js` |
+| `tools/test/` | Headless Chrome tests (macOS): `bash tools/test/run.sh test14.js` |
 
 ## Good to know
 

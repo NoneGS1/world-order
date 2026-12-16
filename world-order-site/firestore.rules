@@ -1,0 +1,134 @@
+rules_version = '2';
+
+// World Order - Firestore security rules.
+// Paste this whole file into Firebase console > Firestore Database > Rules, then press Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- Who is who ----
+    // Only verified Google accounts from your domain can use the game. CHANGE example.edu to your domain
+    // (the same one as ALLOWED_DOMAIN in tools/site_wiring.js). Keep the [.] before the ending.
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.matches('.*@example[.]edu$');
+    }
+    function isMe(uid) { return signedIn() && request.auth.uid == uid; }
+    function gmDoc() { return /databases/$(database)/documents/config/gm; }
+    function isGM() { return signedIn() && exists(gmDoc()) && get(gmDoc()).data.uid == request.auth.uid; }
+    function countryDoc(code) { return /databases/$(database)/documents/countries/$(code); }
+    function leads(code) { return signedIn() && exists(countryDoc(code)) && get(countryDoc(code)).data.player == request.auth.uid; }
+
+    // Private channels are named "dm:AAA-BBB" (two country codes, sorted). "assembly" is public.
+    function parties(ch) { return ch.split(':')[1].split('-'); }
+    // Bloc chats are named "bloc:<id>"; only the bloc's members (by account) can read them.
+    function blocDoc(id) { return /databases/$(database)/documents/blocs/$(id); }
+    function inBloc(ch) { return exists(blocDoc(ch.split(':')[1])) && request.auth.uid in get(blocDoc(ch.split(':')[1])).data.uids; }
+    function canReadChannel(ch) {
+      return ch == 'assembly' || isGM()
+        || (ch.matches('bloc:.*') && inBloc(ch))
+        || (ch.matches('dm:.*') && (leads(parties(ch)[0]) || leads(parties(ch)[1])));
+    }
+
+    // ---- Game Master seat: the first signed-in person to claim it gets it ----
+    match /config/gm {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isGM();
+    }
+
+    // ---- Shared world: everyone reads, only the GM changes it ----
+    match /game/{doc}      { allow read: if signedIn(); allow write: if isGM(); }
+    match /countries/{code} { allow read: if signedIn(); allow write: if isGM(); }
+    match /news/{turn}      { allow read: if signedIn(); allow write: if isGM(); }
+    match /newsimg/{id}     { allow read: if signedIn(); allow write: if isGM(); }  // pictures in the bulletin
+    match /world/{doc}      { allow read: if signedIn(); allow write: if isGM(); }
+
+    // ---- GM-only notes (NPC plans, secret objectives) ----
+    match /gm/{doc} { allow read, write: if isGM(); }
+
+    // ---- Player names shown in the game ----
+    match /profiles/{uid} {
+      allow read: if signedIn();
+      allow write: if isMe(uid) && request.resource.data.name is string && request.resource.data.name.size() <= 80;
+    }
+
+    // ---- Requests to lead a country: each player writes their own ----
+    match /claims/{uid} {
+      allow read: if signedIn();
+      allow write: if isGM() || isMe(uid);
+    }
+
+    // ---- Orders: each player reads and writes only their own; the GM sees all (and test seats) ----
+    match /orders/{id} {
+      allow read, write: if isGM() || isMe(id);
+    }
+
+    // ---- Private briefings and secret objectives: only that player and the GM ----
+    match /briefings/{uid}/items/{item} {
+      allow read: if isGM() || isMe(uid);
+      allow write: if isGM();
+    }
+
+    // ---- End-of-season vote: secret ballot, only the voter and the GM can read it ----
+    match /votes/{uid} {
+      allow read: if isGM() || isMe(uid);
+      allow write: if isGM() || isMe(uid);
+    }
+
+    // ---- Blocs: anyone can see them; a leader founds one for their own country; members edit it;
+    //      an invited country joins (lastJoin) or declines (lastDecline) only for itself ----
+    match /blocs/{id} {
+      allow read: if signedIn();
+      allow create: if isGM() || (leads(request.resource.data.founder)
+        && request.resource.data.members == [request.resource.data.founder]
+        && request.resource.data.uids == [request.auth.uid]);
+      allow update: if isGM()
+        || (signedIn() && request.auth.uid in resource.data.uids)
+        || (leads(request.resource.data.lastJoin) && request.resource.data.lastJoin in resource.data.invites
+            && request.auth.uid in request.resource.data.uids)
+        || (leads(request.resource.data.lastDecline) && request.resource.data.lastDecline in resource.data.invites
+            && !(request.resource.data.lastDecline in request.resource.data.invites)
+            && request.resource.data.members == resource.data.members && request.resource.data.uids == resource.data.uids);
+      allow delete: if isGM() || (signedIn() && request.auth.uid in resource.data.uids);
+    }
+
+    // ---- One-way notices from the GM: a leader reads their own country's and the ALL notice ----
+    match /notices/{code} {
+      allow read: if isGM() || (code == 'ALL' && signedIn()) || leads(code);
+      allow write: if isGM();
+    }
+
+    // ---- Bug reports and suggestions: any signed-in player sends one under their own account; only the GM reads them ----
+    match /reports/{id} {
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.text is string && request.resource.data.text.size() <= 2000;
+      allow read, update, delete: if isGM();
+    }
+
+    // ---- Messages ----
+    // ---- Which background nations a country has talked to (private to its leader and the GM) ----
+    match /contacts/{code} { allow read, write: if isGM() || leads(code); }
+
+    match /channels/{ch}/msgs/{id} {
+      allow read: if signedIn() && canReadChannel(ch);
+      // You can only post as a country you lead (the GM can post as any), only into a channel
+      // that country belongs to, and only under your own account.
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.ch == ch
+        && request.resource.data.from is string
+        && (ch == 'assembly'
+            || (ch.matches('dm:.*') && request.resource.data.from in parties(ch))
+            || (ch.matches('bloc:.*') && exists(blocDoc(ch.split(':')[1])) && request.resource.data.from in get(blocDoc(ch.split(':')[1])).data.members))
+        && (isGM() || leads(request.resource.data.from))
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 2000;
+      allow update, delete: if isGM();
+    }
+    // The GM reads every channel at once.
+    match /{path=**}/msgs/{id} {
+      allow read: if isGM();
+    }
+  }
+}

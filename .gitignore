@@ -1,0 +1,7 @@
+.DS_Store
+tools/test/page.html
+tools/test/main.js
+*.pem
+*firebase-adminsdk*.json
+serviceAccount*.json
+.env
